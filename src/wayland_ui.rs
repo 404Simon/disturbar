@@ -19,6 +19,8 @@ use crate::renderer::{self, ShmBarBuffer};
 use crate::signals;
 use crate::status::{self, BarStatus, StatusEvent, StatusEventStreams, WorkspaceStatus};
 
+const BUFFER_RETRY_MS: u64 = 250;
+
 pub fn run_wayland_bar() -> Result<(), String> {
     signals::register_signal_handlers();
 
@@ -59,8 +61,11 @@ pub fn run_wayland_bar() -> Result<(), String> {
 
     loop {
         let signal = signals::take_visibility_signal();
-        if signal & SIGNAL_SHOW != 0 && !state.visible {
+        // A coalesced SHOW|HIDE batch leaves the bar hidden; skip the refresh
+        // (spawns wpctl/rmpc) since we are going to stay hidden anyway.
+        if signal & SIGNAL_SHOW != 0 && !state.visible && signal & SIGNAL_HIDE == 0 {
             state.visible = true;
+            state.refresh_volume_and_song();
             state.mark_all_for_redraw();
         }
         if signal & SIGNAL_HIDE != 0 && state.visible {
@@ -81,6 +86,10 @@ pub fn run_wayland_bar() -> Result<(), String> {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(e))
                     if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                // A signal (Super press/release) interrupts the blocking read;
+                // that is expected, keep the loop alive.
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(format!("read wayland events: {e}")),
             }
         }
@@ -136,6 +145,8 @@ struct MonitorBar {
     hidden_buffer_dirty: bool,
     visible_buffer: Option<ShmBarBuffer>,
     hidden_buffer: Option<ShmBarBuffer>,
+    buffer_failure_reported: bool,
+    buffer_retry_after: Option<Instant>,
 }
 
 impl AppState {
@@ -223,6 +234,8 @@ impl AppState {
             hidden_buffer_dirty: true,
             visible_buffer: None,
             hidden_buffer: None,
+            buffer_failure_reported: false,
+            buffer_retry_after: None,
         });
     }
 
@@ -260,7 +273,20 @@ impl AppState {
 
     fn refresh_detail_status(&mut self) {
         self.status.battery = status::gather_battery(self.detail_mode);
+        if self.visible {
+            self.status.volume = status::gather_volume(self.detail_mode);
+        }
+        self.mark_all_visible_buffers_dirty();
+    }
+
+    // wpctl/rmpc are only polled while visible, so fetch their values once when
+    // the bar appears instead of showing stale data from the last show.
+    fn refresh_volume_and_song(&mut self) {
         self.status.volume = status::gather_volume(self.detail_mode);
+        self.status.song = status::gather_song();
+        let now = Instant::now();
+        self.last_volume_poll = now;
+        self.last_song_poll = now;
         self.mark_all_visible_buffers_dirty();
     }
 
@@ -306,7 +332,10 @@ impl AppState {
             self.last_workspace_poll = now;
         }
 
-        if now.duration_since(self.last_volume_poll) >= Duration::from_millis(volume_poll_ms) {
+        // The pollers spawn subprocesses (wpctl/rmpc); skip them while hidden.
+        if self.visible
+            && now.duration_since(self.last_volume_poll) >= Duration::from_millis(volume_poll_ms)
+        {
             let next_volume = status::gather_volume(self.detail_mode);
             if self.status.volume != next_volume {
                 self.status.volume = next_volume;
@@ -315,7 +344,9 @@ impl AppState {
             self.last_volume_poll = now;
         }
 
-        if now.duration_since(self.last_song_poll) >= Duration::from_millis(song_poll_ms) {
+        if self.visible
+            && now.duration_since(self.last_song_poll) >= Duration::from_millis(song_poll_ms)
+        {
             let next_song = status::gather_song();
             if self.status.song != next_song {
                 self.status.song = next_song;
@@ -446,9 +477,18 @@ impl MonitorBar {
             center,
             right,
         );
-        self.visible_buffer =
-            renderer::create_buffer_from_pixels(shm, qh, self.width, self.height, &pixels);
+        let buffer =
+            match renderer::create_buffer_from_pixels(shm, qh, self.width, self.height, &pixels) {
+                Ok(buffer) => buffer,
+                Err(err) => {
+                    self.report_buffer_failure(err);
+                    return;
+                }
+            };
+        self.visible_buffer = Some(buffer);
         self.visible_buffer_dirty = false;
+        self.buffer_failure_reported = false;
+        self.buffer_retry_after = None;
     }
 
     fn ensure_hidden_buffer(&mut self, shm: &wl_shm::WlShm, qh: &QueueHandle<AppState>) {
@@ -456,9 +496,36 @@ impl MonitorBar {
             return;
         }
 
-        self.hidden_buffer =
-            renderer::create_solid_bar_buffer(shm, qh, self.width, self.height, BAR_HIDDEN_RGBA);
+        let buffer = match renderer::create_solid_bar_buffer(
+            shm,
+            qh,
+            self.width,
+            self.height,
+            BAR_HIDDEN_RGBA,
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                self.report_buffer_failure(err);
+                return;
+            }
+        };
+        self.hidden_buffer = Some(buffer);
         self.hidden_buffer_dirty = false;
+        self.buffer_failure_reported = false;
+        self.buffer_retry_after = None;
+    }
+
+    fn report_buffer_failure(&mut self, err: std::io::Error) {
+        // Cap retries at ~4/s; needs_redraw and the dirty flag stay set so the
+        // bar recovers by itself once buffer creation works again.
+        self.buffer_retry_after = Some(Instant::now() + Duration::from_millis(BUFFER_RETRY_MS));
+        if !self.buffer_failure_reported {
+            eprintln!(
+                "disturbar: failed to create bar shm buffer on {}: {err}",
+                self.output_name.as_deref().unwrap_or("unknown output")
+            );
+            self.buffer_failure_reported = true;
+        }
     }
 
     fn redraw(
@@ -475,6 +542,11 @@ impl MonitorBar {
             || self.closed
             || self.width == 0
             || self.height == 0
+        {
+            return;
+        }
+        if let Some(retry_after) = self.buffer_retry_after
+            && Instant::now() < retry_after
         {
             return;
         }

@@ -1,8 +1,8 @@
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use tempfile::tempfile;
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer, wl_shm};
 
@@ -19,6 +19,28 @@ pub struct ShmBarBuffer {
     #[allow(dead_code)]
     file: File,
     pub buffer: wl_buffer::WlBuffer,
+}
+
+impl Drop for ShmBarBuffer {
+    // Without destroy the compositor keeps the deleted shm file mapped (and its
+    // tmpfs quota) every time a buffer is replaced, so memory grows forever.
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
+// Anonymous memory instead of a /tmp file: a full or quota-exhausted /tmp must
+// not be able to break the bar.
+fn create_shm_file() -> std::io::Result<File> {
+    let name = CString::new("disturbar-bar")
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid memfd name"))?;
+    // SAFETY: name is a valid NUL-terminated string.
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: memfd_create returned a fresh fd that we own.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
 pub fn render_visible_pixels(
@@ -90,7 +112,7 @@ pub fn create_solid_bar_buffer<State>(
     width: u32,
     height: u32,
     rgba: [u8; 4],
-) -> Option<ShmBarBuffer>
+) -> Result<ShmBarBuffer, std::io::Error>
 where
     State: wayland_client::Dispatch<wl_shm::WlShm, ()>
         + wayland_client::Dispatch<wl_buffer::WlBuffer, ()>
@@ -98,12 +120,20 @@ where
         + 'static,
 {
     if width == 0 || height == 0 {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty bar size",
+        ));
     }
 
-    let stride = width.checked_mul(4)?;
-    let size_u32 = stride.checked_mul(height)?;
-    let size = usize::try_from(size_u32).ok()?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too wide"))?;
+    let size_u32 = stride
+        .checked_mul(height)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too large"))?;
+    let size = usize::try_from(size_u32)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too large"))?;
 
     let mut pixels = vec![0_u8; size];
     for px in pixels.chunks_exact_mut(4) {
@@ -122,7 +152,7 @@ pub fn create_buffer_from_pixels<State>(
     width: u32,
     height: u32,
     pixels: &[u8],
-) -> Option<ShmBarBuffer>
+) -> Result<ShmBarBuffer, std::io::Error>
 where
     State: wayland_client::Dispatch<wl_shm::WlShm, ()>
         + wayland_client::Dispatch<wl_buffer::WlBuffer, ()>
@@ -130,21 +160,32 @@ where
         + 'static,
 {
     if width == 0 || height == 0 {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty bar size",
+        ));
     }
 
-    let stride = width.checked_mul(4)?;
-    let size_u32 = stride.checked_mul(height)?;
-    let size = usize::try_from(size_u32).ok()?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too wide"))?;
+    let size_u32 = stride
+        .checked_mul(height)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too large"))?;
+    let size = usize::try_from(size_u32)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bar too large"))?;
     if pixels.len() != size {
-        return None;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pixel buffer size mismatch",
+        ));
     }
 
-    let mut file = tempfile().ok()?;
-    file.set_len(u64::from(size_u32)).ok()?;
+    let mut file = create_shm_file()?;
+    file.set_len(u64::from(size_u32))?;
 
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.write_all(pixels).ok()?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(pixels)?;
 
     let pool = shm.create_pool(file.as_fd(), size_u32 as i32, qh, ());
     let buffer = pool.create_buffer(
@@ -158,7 +199,7 @@ where
     );
     pool.destroy();
 
-    Some(ShmBarBuffer { file, buffer })
+    Ok(ShmBarBuffer { file, buffer })
 }
 
 fn fill_rect(pixels: &mut [u8], width: u32, height: u32, rect: Rect, rgba: [u8; 4]) {
@@ -361,7 +402,9 @@ fn glyph_rows(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_centered_text, text_width, truncate_text_to_width};
+    use super::{create_shm_file, fit_centered_text, text_width, truncate_text_to_width};
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn truncate_text_to_width_adds_ellipsis_when_needed() {
@@ -374,5 +417,26 @@ mod tests {
         assert_eq!(text, "SONG NAME");
         assert!(x >= 120);
         assert!(x + text_width(&text) <= 260);
+    }
+
+    #[test]
+    fn create_shm_file_uses_cloexec_memfd() {
+        let mut file = create_shm_file().expect("memfd");
+        let fd = file.as_raw_fd();
+
+        let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).expect("fd link");
+        let link = link.to_string_lossy();
+        assert!(link.contains("memfd:disturbar-bar"), "{link}");
+        assert!(!link.contains("/tmp"), "{link}");
+
+        // SAFETY: fd is a valid open descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+
+        file.set_len(64).expect("set_len");
+        file.seek(SeekFrom::Start(0)).expect("seek");
+        file.write_all(&[7_u8; 64]).expect("write_all");
+        assert_eq!(file.metadata().expect("metadata").len(), 64);
     }
 }
