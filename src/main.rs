@@ -1,3 +1,4 @@
+mod battery;
 mod canvas;
 mod cli;
 mod constants;
