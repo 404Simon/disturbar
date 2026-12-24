@@ -3,6 +3,7 @@ mod canvas;
 mod cli;
 mod constants;
 mod font;
+mod hyprland;
 mod input_backend;
 mod memory;
 mod probe;
