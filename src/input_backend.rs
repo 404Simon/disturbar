@@ -1,104 +1,124 @@
-use evdev_rs::enums::{EV_KEY, int_to_ev_key};
-use input::event::KeyboardEvent;
-use input::event::keyboard::KeyboardEventTrait;
-use input::event::tablet_pad::KeyState;
-use input::{Event, Libinput, LibinputInterface};
-use nix::poll::{PollFd, PollFlags, poll};
-use std::fs::{File, OpenOptions};
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::{fs::OpenOptionsExt, io::OwnedFd};
+use std::fs::OpenOptions;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use crate::process;
+use anyhow::{Context, anyhow};
+use input::event::Event;
+use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
+use input::{Libinput, LibinputInterface};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::OFlags;
+use rustix::io::{Errno, retry_on_intr};
 
-struct Interface;
+use crate::view::{View, ViewSender};
 
-impl LibinputInterface for Interface {
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_LEFTMETA: u32 = 125;
+const KEY_RIGHTMETA: u32 = 126;
+
+struct DeviceOpener;
+
+impl LibinputInterface for DeviceOpener {
     fn open_restricted(&mut self, path: &Path, flags: i32) -> Result<OwnedFd, i32> {
+        let mode = OFlags::from_bits_retain(flags.cast_unsigned()) & OFlags::RWMODE;
         OpenOptions::new()
             .custom_flags(flags)
-            .read(flags & libc::O_WRONLY == 0)
-            .write(flags & libc::O_WRONLY != 0 || flags & libc::O_RDWR != 0)
+            .read(mode != OFlags::WRONLY)
+            .write(mode != OFlags::RDONLY)
             .open(path)
-            .map(|file| file.into())
-            .map_err(|err| err.raw_os_error().unwrap_or(libc::EACCES))
+            .map(OwnedFd::from)
+            .map_err(|error| error.raw_os_error().unwrap_or(Errno::ACCESS.raw_os_error()))
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
-        drop(File::from(fd));
+        drop(fd);
     }
 }
 
-pub fn run_input_backend() {
-    let mut input = Libinput::new_with_udev(Interface);
-    if input.udev_assign_seat("seat0").is_err() {
-        eprintln!("disturbar: could not assign libinput seat0");
-        return;
-    }
+#[derive(Default)]
+struct HeldModifiers {
+    left_meta: bool,
+    right_meta: bool,
+    left_shift: bool,
+    right_shift: bool,
+}
 
-    let fd = input.as_raw_fd();
-    if fd == -1 {
-        eprintln!("disturbar: libinput returned invalid file descriptor");
-        return;
-    }
-
-    let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    let pollfd = PollFd::new(borrowed_fd, PollFlags::POLLIN);
-
-    let mut left_meta = false;
-    let mut right_meta = false;
-    let mut left_shift = false;
-    let mut right_shift = false;
-    let mut visible = false;
-    let mut detail = false;
-
-    while poll(&mut [pollfd.clone()], None::<u8>).is_ok() {
-        if let Err(err) = input.dispatch() {
-            eprintln!("disturbar: libinput dispatch failed: {err}");
-            continue;
+impl HeldModifiers {
+    fn update(&mut self, key: u32, pressed: bool) {
+        match key {
+            KEY_LEFTMETA => self.left_meta = pressed,
+            KEY_RIGHTMETA => self.right_meta = pressed,
+            KEY_LEFTSHIFT => self.left_shift = pressed,
+            KEY_RIGHTSHIFT => self.right_shift = pressed,
+            _ => {}
         }
+    }
 
+    fn view(&self) -> View {
+        match (
+            self.left_meta || self.right_meta,
+            self.left_shift || self.right_shift,
+        ) {
+            (false, _) => View::Hidden,
+            (true, false) => View::Summary,
+            (true, true) => View::Detail,
+        }
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let sender = ViewSender::new().context("create view socket")?;
+    let mut input = Libinput::new_with_udev(DeviceOpener);
+    input
+        .udev_assign_seat("seat0")
+        .map_err(|()| anyhow!("assign libinput seat0"))?;
+
+    let mut held = HeldModifiers::default();
+    let mut view = View::Hidden;
+
+    loop {
+        input.dispatch().context("dispatch libinput")?;
         for event in &mut input {
-            let event = match event {
-                Event::Keyboard(KeyboardEvent::Key(event)) => event,
-                _ => continue,
-            };
-
-            let Some(ev_key) = int_to_ev_key(event.key()) else {
-                continue;
-            };
-
-            let pressed = event.key_state() == KeyState::Pressed;
-
-            match ev_key {
-                EV_KEY::KEY_LEFTMETA => left_meta = pressed,
-                EV_KEY::KEY_RIGHTMETA => right_meta = pressed,
-                EV_KEY::KEY_LEFTSHIFT => left_shift = pressed,
-                EV_KEY::KEY_RIGHTSHIFT => right_shift = pressed,
-                _ => continue,
-            }
-
-            let next_visible = left_meta || right_meta;
-            if next_visible != visible {
-                process::send_signal(if next_visible {
-                    libc::SIGUSR1
-                } else {
-                    libc::SIGUSR2
-                });
-                visible = next_visible;
-            }
-
-            let next_detail = next_visible && (left_shift || right_shift);
-            if next_detail != detail {
-                process::send_signal(if next_detail {
-                    libc::SIGWINCH
-                } else {
-                    libc::SIGURG
-                });
-                detail = next_detail;
+            match event {
+                Event::Keyboard(KeyboardEvent::Key(event)) => {
+                    held.update(event.key(), event.key_state() == KeyState::Pressed);
+                    let next = held.view();
+                    if next != view {
+                        view = next;
+                        if let Err(error) = sender.send(view) {
+                            eprintln!("disturbar: send view: {error}");
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        retry_on_intr(|| poll(&mut [PollFd::new(&input, PollFlags::IN)], None))
+            .context("poll libinput")?;
     }
+}
 
-    eprintln!("disturbar: input backend stopped");
+#[cfg(test)]
+mod tests {
+    use super::{HeldModifiers, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTMETA};
+    use crate::view::View;
+
+    #[test]
+    fn view_follows_held_modifiers() {
+        let mut held = HeldModifiers::default();
+        let steps = [
+            (KEY_LEFTSHIFT, true, View::Hidden),
+            (KEY_LEFTMETA, true, View::Detail),
+            (KEY_LEFTSHIFT, false, View::Summary),
+            (KEY_RIGHTMETA, true, View::Summary),
+            (KEY_LEFTMETA, false, View::Summary),
+            (KEY_RIGHTMETA, false, View::Hidden),
+        ];
+        for (key, pressed, expected) in steps {
+            held.update(key, pressed);
+            assert_eq!(held.view(), expected);
+        }
+    }
 }
