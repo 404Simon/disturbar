@@ -12,6 +12,7 @@ mod renderer;
 mod signals;
 mod song;
 mod status;
+mod view;
 mod volume;
 mod wayland_ui;
 
