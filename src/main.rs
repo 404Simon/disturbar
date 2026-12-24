@@ -8,6 +8,7 @@ mod memory;
 mod process;
 mod renderer;
 mod signals;
+mod song;
 mod status;
 mod volume;
 mod wayland_ui;
