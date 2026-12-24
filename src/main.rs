@@ -9,6 +9,7 @@ mod process;
 mod renderer;
 mod signals;
 mod status;
+mod volume;
 mod wayland_ui;
 
 use cli::Mode;
