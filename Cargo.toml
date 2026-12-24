@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["event", "fs"] }
 input = "0.10"
 nix = { version = "0.32", features = ["poll"] }
 evdev-rs = "0.6.2"

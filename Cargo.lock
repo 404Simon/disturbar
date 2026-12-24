@@ -44,6 +44,7 @@ dependencies = [
  "input",
  "libc",
  "nix",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
