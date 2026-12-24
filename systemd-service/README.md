@@ -56,7 +56,7 @@ EOF
 
 If this file exists, values there override unit defaults.
 
-For Nix or other non-standard installs, keep `PATH` sane for standard runtime tools.
+`PATH` must contain `wpctl` and `mukke`. Workspaces need `HYPRLAND_INSTANCE_SIGNATURE`, which Hyprland exports to the user session.
 
 Recommended example:
 
@@ -77,6 +77,16 @@ sudo systemctl enable --now disturbar-input-backend.service
 # User service for the UI
 systemctl --user daemon-reload
 systemctl --user enable --now disturbar-ui.service
+```
+
+## Updating
+
+Both services run the same binary and must be restarted together:
+
+```bash
+sudo install -m 0755 ./target/release/disturbar /usr/local/bin/disturbar
+sudo systemctl restart disturbar-input-backend.service
+systemctl --user restart disturbar-ui.service
 ```
 
 ## Notes
