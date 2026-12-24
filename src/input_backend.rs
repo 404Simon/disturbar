@@ -4,9 +4,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, anyhow};
-use input::event::Event;
+use input::event::device::DeviceEvent;
 use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
-use input::{Libinput, LibinputInterface};
+use input::event::{Event, EventTrait};
+use input::{Libinput, LibinputInterface, SendEventsMode};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::OFlags;
 use rustix::io::{Errno, retry_on_intr};
@@ -82,6 +83,12 @@ pub fn run() -> anyhow::Result<()> {
         input.dispatch().context("dispatch libinput")?;
         for event in &mut input {
             match event {
+                Event::Device(DeviceEvent::Added(event)) => {
+                    let device = event.device();
+                    if !device.keyboard_has_key(KEY_LEFTMETA).unwrap_or(false) {
+                        let _ = device.config_send_events_set_mode(SendEventsMode::DISABLED);
+                    }
+                }
                 Event::Keyboard(KeyboardEvent::Key(event)) => {
                     held.update(event.key(), event.key_state() == KeyState::Pressed);
                     let next = held.view();
