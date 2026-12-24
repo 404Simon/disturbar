@@ -1,5 +1,6 @@
 mod cli;
 mod constants;
+mod font;
 mod input_backend;
 mod process;
 mod renderer;
