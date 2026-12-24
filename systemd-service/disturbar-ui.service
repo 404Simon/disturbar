@@ -1,6 +1,8 @@
 [Unit]
 Description=disturbar UI
 After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

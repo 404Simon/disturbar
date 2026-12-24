@@ -1,6 +1,7 @@
 [Unit]
 Description=disturbar input backend (Super hold listener)
 After=multi-user.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
