@@ -3,6 +3,7 @@ mod cli;
 mod constants;
 mod font;
 mod input_backend;
+mod memory;
 mod process;
 mod renderer;
 mod signals;
